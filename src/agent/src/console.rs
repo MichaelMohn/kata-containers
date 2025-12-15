@@ -23,11 +23,36 @@ use std::sync::Arc;
 use std::sync::Mutex as SyncMutex;
 
 use futures::StreamExt;
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::select;
 use tokio::sync::watch::Receiver;
+use tokio::sync::Mutex as AsyncMutex;
+use tokio::time::{timeout, Duration as TokioDuration, Instant};
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 const CONSOLE_PATH: &str = "/dev/console";
+
+
+// Headless single-command exec protocol (v1).
+// See src/tools/kata-ctl/src/ops/exec_ops.rs for the host-side details.
+const EXEC_PROTO_MAGIC: &[u8] = b"KATAEXEC1\n";
+const EXEC_FRAME_STDOUT: u8 = 1;
+const EXEC_FRAME_STDERR: u8 = 2;
+const EXEC_FRAME_EXIT: u8 = 3;
+
+#[derive(serde::Deserialize)]
+struct ExecRequest {
+    argv: Vec<String>,
+}
+
+fn frame_header(kind: u8, len: u32) -> [u8; 5] {
+    let mut h = [0u8; 5];
+    h[0] = kind;
+    h[1..5].copy_from_slice(&len.to_be_bytes());
+    h
+}
 
 lazy_static! {
     static ref SHELLS: Arc<SyncMutex<Vec<String>>> = {

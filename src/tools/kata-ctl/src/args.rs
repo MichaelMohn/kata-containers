@@ -207,12 +207,24 @@ pub struct DirectVolResizeArgs {
 }
 
 #[derive(Debug, Args)]
+#[command(trailing_var_arg = true, allow_hyphen_values = true)]
 pub struct ExecArguments {
     /// pod sandbox ID.
     pub sandbox_id: String,
+
     #[clap(short = 'p', long = "kata-debug-port", default_value_t = 1026)]
     /// kata debug console vport same as configuration, default is 1026.
     pub vport: u32,
+
+    /// If true (default), open an interactive debug console session.
+    /// If false, run a single command (provided after `--`) and then exit.
+    #[arg(long = "interactive", default_value_t = true)]
+    pub interactive: bool,
+
+    /// Command to execute inside the guest (only used when --interactive=false).
+    /// Per convention, `--` delimits the command.
+    #[arg(last = true, num_args = 0.., value_name = "COMMAND")]
+    pub command: Vec<String>,
 }
 
 #[derive(Args, Debug)]

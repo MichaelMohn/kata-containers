@@ -35,6 +35,100 @@ const SCHEME_HYBRID_VSOCK: &str = "HVSOCK";
 const EPOLL_EVENTS_LEN: usize = 16;
 const KATA_AGENT_VSOCK_TIMEOUT: u64 = 5;
 
+// Headless single-command exec protocol (v1).
+// The client sends: MAGIC + <u32_be json_len> + <json bytes>.
+// The agent responds with a stream of frames:
+//   <u8 kind> + <u32_be len> + <payload bytes>
+// where kind: 1=stdout, 2=stderr, 3=exit (payload is i32_be exit code).
+const EXEC_PROTO_MAGIC: &[u8] = b"KATAEXEC1\n";
+const EXEC_FRAME_STDOUT: u8 = 1;
+const EXEC_FRAME_STDERR: u8 = 2;
+const EXEC_FRAME_EXIT: u8 = 3;
+
+#[derive(serde::Serialize)]
+struct ExecRequest {
+    argv: Vec<String>,
+}
+
+fn write_u32_be(w: &mut UnixStream, v: u32) -> io::Result<()> {
+    w.write_all(&v.to_be_bytes())
+}
+
+fn read_u32_be(r: &mut UnixStream) -> io::Result<u32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(u32::from_be_bytes(b))
+}
+
+fn read_i32_be(r: &mut UnixStream) -> io::Result<i32> {
+    let mut b = [0u8; 4];
+    r.read_exact(&mut b)?;
+    Ok(i32::from_be_bytes(b))
+}
+
+fn do_run_exec_headless(
+    sandbox_id: &str,
+    dbg_console_vport: u32,
+    argv: Vec<String>,
+) -> anyhow::Result<()> {
+    if argv.is_empty() {
+        return Err(anyhow!("no command provided (use `-- <command> ...`)"));
+    }
+
+    let server_url = get_server_socket(sandbox_id).context("get debug console socket URL")?;
+    if server_url.is_empty() {
+        return Err(anyhow!("server url is empty."));
+    }
+
+    let mut sock_stream = setup_client(server_url, dbg_console_vport)?;
+
+    // Send request
+    sock_stream.write_all(EXEC_PROTO_MAGIC)?;
+    let req = ExecRequest { argv };
+    let json = serde_json::to_vec(&req)?;
+    write_u32_be(&mut sock_stream, json.len() as u32)?;
+    sock_stream.write_all(&json)?;
+
+    // Read frames until we get an exit code.
+    loop {
+        let mut kind = [0u8; 1];
+        match sock_stream.read_exact(&mut kind) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                return Err(anyhow!("connection closed before receiving exit code"));
+            }
+            Err(e) => return Err(anyhow!(e).context("failed to read exec frame kind")),
+        }
+
+        let len = read_u32_be(&mut sock_stream)
+            .map_err(|e| anyhow!(e).context("failed to read exec frame length"))?;
+        let mut payload = vec![0u8; len as usize];
+        sock_stream
+            .read_exact(&mut payload)
+            .map_err(|e| anyhow!(e).context("failed to read exec frame payload"))?;
+
+        match kind[0] {
+            EXEC_FRAME_STDOUT => {
+                io::stdout().write_all(&payload)?;
+                io::stdout().flush()?;
+            }
+            EXEC_FRAME_STDERR => {
+                io::stderr().write_all(&payload)?;
+                io::stderr().flush()?;
+            }
+            EXEC_FRAME_EXIT => {
+                if payload.len() != 4 {
+                    return Err(anyhow!("invalid exit frame length: {}", payload.len()));
+                }
+                let code = i32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+                // Preserve the command's exit code.
+                std::process::exit(code);
+            }
+            other => return Err(anyhow!("unknown exec frame kind: {}", other)),
+        }
+    }
+}
+
 type Result<T> = std::result::Result<T, Error>;
 
 // Convenience macro to obtain the scope logger
